@@ -676,6 +676,9 @@
                     <!-- Layer 2: ชั้นระบายสีและถังเทสี (อยู่ใต้เส้นที่เด็กวาด) -->
                     <canvas id="color-canvas" width="1200" height="600" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
 
+                    <!-- Layer 2.5: ชั้นพรีวิวสีพื้นภายในรูปทรง (อยู่ใต้เส้นประและเส้นวาด เพื่อให้มองเห็นเส้นเดิมที่ซ้อนทับกันตลอดเวลา) -->
+                    <canvas id="fx-fill-canvas" width="1200" height="600" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
+
                     <!-- Layer 3: เส้นประต้นแบบ (Dashed Guide) -->
                     <canvas id="guide-canvas" width="1200" height="600" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
 
@@ -1013,6 +1016,8 @@
         const guideCtx = guideCanvas.getContext('2d', { willReadFrequently: true });
         const drawCanvas = document.getElementById('draw-canvas');
         const drawCtx = drawCanvas.getContext('2d', { willReadFrequently: true });
+        const fxFillCanvas = document.getElementById('fx-fill-canvas');
+        const fxFillCtx = fxFillCanvas ? fxFillCanvas.getContext('2d') : null;
         const fxCanvas = document.getElementById('fx-canvas');
         const fxCtx = fxCanvas.getContext('2d');
         const miniRefCanvas = document.getElementById('mini-ref-canvas');
@@ -3658,15 +3663,6 @@
 
             const isClosedShape = (shape.type !== 'line' && shape.type !== 'curve');
 
-            if (mode === 'eraseFill') {
-                if (isClosedShape) {
-                    ctx.globalCompositeOperation = 'destination-out';
-                    ctx.fill();
-                }
-                ctx.restore();
-                return;
-            }
-
             if ((mode === 'both' || mode === 'fillOnly') && shape.filled && isClosedShape) {
                 ctx.save();
                 ctx.fillStyle = shape.fillColor !== undefined ? shape.fillColor : state.color2;
@@ -3757,13 +3753,17 @@
         // วาดรูปทรงพร้อมกรอบเส้นประบางและจุดดึงย่อ/ขยายขนาดคงที่บนหน้าจอ (ไม่ขยายใหญ่บังรูปตอนซูม 400%)
         function renderActiveShapeOverlay() {
             fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            if (fxFillCtx) fxFillCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
             if (!state.activeShape) return;
 
             const s = state.activeShape;
             const { invX, invY, inv } = getOverlayScale();
 
-            // 1. วาดตัวรูปทรงจริง (ขอบใช้ Color 1, สีภายในใช้ Color 2)
-            renderShapeObject(fxCtx, s, 'both');
+            // 1. วาดสีภายใน (Color 2) บนชั้นใต้เส้นวาด และวาดเส้นขอบ (Color 1) บนชั้นบนสุด เพื่อไม่ให้บังเส้นของรูปทรงเดิมที่ซ้อนทับกัน
+            if (fxFillCtx && s.filled && s.type !== 'line' && s.type !== 'curve') {
+                renderShapeObject(fxFillCtx, s, 'fillOnly');
+            }
+            renderShapeObject(fxCtx, s, 'strokeOnly');
 
             // 2. วาดกรอบสี่เหลี่ยมเส้นประบาง 1px บนหน้าจอล้อมรอบด้านนอกรูปทรง
             const { boxLeft, boxRight, boxTop, boxBottom } = getShapeBoundingBox(s);
@@ -3827,13 +3827,11 @@
             }
             return null;
         }
-
-        // ยืนยันการวางรูปทรงลงบนกระดานหลัก (สีภายใน Color 2 ลงบน colorCtx และเส้นขอบ Color 1 ลงบน drawCtx)
+        // ยืนยันการวางรูปทรงลงบนกระดานหลัก (สีภายใน Color 2 ลงบน colorCtx ใต้เส้น และเส้นขอบ Color 1 ลงบน drawCtx โดยยังคงเส้นเดิมที่ซ้อนทับกันไว้ทั้งหมด)
         function commitActiveShape() {
             if (!state.activeShape) return;
             saveHistorySnapshot();
             if (state.activeShape.filled && state.activeShape.type !== 'line' && state.activeShape.type !== 'curve') {
-                renderShapeObject(drawCtx, state.activeShape, 'eraseFill');
                 renderShapeObject(colorCtx, state.activeShape, 'fillOnly');
             }
             if (state.tool !== 'select') {
@@ -3842,6 +3840,7 @@
             state.activeShape = null;
             state.shapeAction = null;
             fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            if (fxFillCtx) fxFillCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
             drawCanvas.style.cursor = 'crosshair';
             updateTraceProgress();
         }
@@ -3852,6 +3851,7 @@
             state.activeShape = null;
             state.shapeAction = null;
             fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            if (fxFillCtx) fxFillCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
             drawCanvas.style.cursor = 'crosshair';
         }
 
