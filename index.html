@@ -374,16 +374,16 @@
         <!-- กลุ่มที่ 1: Clipboard (Paste / Cut / Copy) -->
         <div class="mspaint-group">
             <div class="mspaint-group-content">
-                <button type="button" onclick="pasteSelectionOrToast()" class="mspaint-tall-btn" title="วางชิ้นงานที่คัดลอกไว้ (Paste)">
+                <button type="button" onclick="pasteSelection()" class="mspaint-tall-btn" title="วางชิ้นงานที่คัดลอกไว้ (Ctrl+V)">
                     <i class="fa-regular fa-clipboard text-xl text-amber-700"></i>
                     <span class="text-[11px] text-slate-700 mt-1">Paste</span>
                 </button>
                 <div class="flex flex-col gap-1 text-[11px] text-slate-600">
-                    <button type="button" onclick="openClearModal()" class="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-blue-50 text-left" title="ล้างกระดานเริ่มใหม่">
-                        <i class="fa-solid fa-scissors text-slate-500 text-xs"></i>
-                        <span>Cut / ล้าง</span>
+                    <button type="button" onclick="cutSelection()" class="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-blue-50 text-left" title="ตัดบริเวณที่เลือกด้วย Select (Ctrl+X)">
+                        <i class="fa-solid fa-scissors text-slate-600 text-xs"></i>
+                        <span>Cut</span>
                     </button>
-                    <button type="button" onclick="copyCanvasSelection()" class="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-blue-50 text-left" title="คัดลอกพื้นที่ที่เลือก (Copy)">
+                    <button type="button" onclick="copySelection()" class="flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-blue-50 text-left" title="คัดลอกบริเวณที่เลือกด้วย Select (Ctrl+C)">
                         <i class="fa-regular fa-copy text-sky-600 text-xs"></i>
                         <span>Copy</span>
                     </button>
@@ -636,7 +636,7 @@
     </div>
 
     <!-- เมนูดรอปดาวน์เลือกความหนาของเส้น 4 ระดับเหมือน MS Paint (Size Dropdown) -->
-    <div id="size-dropdown-menu" class="hidden fixed bg-white border border-slate-300 shadow-xl rounded-md p-2 z-50 w-44">
+    <div id="size-dropdown-menu" onclick="event.stopPropagation()" class="hidden fixed bg-white border border-slate-300 shadow-xl rounded-md p-2 z-50 w-44">
         <div class="flex flex-col gap-1">
             <button type="button" onclick="updateBrushSize(2); closePopups();" class="w-full py-2 px-3 rounded hover:bg-blue-100 flex items-center justify-between">
                 <div class="w-24 h-[2px] bg-slate-900"></div>
@@ -888,8 +888,11 @@
             shapeAction: null,          // 'creating' | 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'p1' | 'p2'
             shapeDragStart: null,       // พิกัดเมาส์เริ่มต้นตอนดึงกรอบหรือย้ายรูปทรง
             shapeInitialSnapshot: null, // พิกัดรูปทรงก่อนเริ่มดึงย่อ/ขยายหรือย้าย
-            selectionBox: null,         // กรอบ Select สี่เหลี่ยมเส้นประ
-            copiedCanvasData: null,     // ข้อมูลภาพที่กด Copy ไว้
+            activeSelection: null,      // กรอบ Select ที่ยกพื้นผิวทั้งก้อนขึ้นมา { x, y, w, h, drawCanvas, colorCanvas }
+            selectionAction: null,      // 'creating' | 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+            selectionDragStart: null,   // พิกัดเมาส์เริ่มต้นขณะสร้าง/ย้าย/ขยาย Select
+            selectionInitialSnapshot: null, // พิกัดเริ่มต้นของ Select ก่อนย้ายหรือย่อ/ขยาย
+            clipboardSelection: null,   // ข้อมูลพื้นผิวที่กด Copy หรือ Cut ไว้ { w, h, drawCanvas, colorCanvas }
             textPosition: null,         // พิกัดที่คลิกวางกล่องข้อความ Text (A)
             leakCount: 0,               // จำนวนครั้งที่เทสีรั่ว เพื่อนำมาคำนวณความประณีต
             // นาฬิกาจับเวลาฝึกซ้อม
@@ -3018,6 +3021,18 @@
             state.panY = Math.min(0, Math.max(minY, state.panY));
         }
 
+        // คำนวณอัตราส่วนชดเชยการซูม เพื่อให้ความหนาเส้นประและขนาดจุดย่อ/ขยายคงที่บนหน้าจอเสมอ ไม่ใหญ่ตามการซูม
+        function getOverlayScale() {
+            const rect = drawCanvas.getBoundingClientRect();
+            if (!rect || rect.width <= 0 || rect.height <= 0) {
+                const inv = 1 / Math.max(1, state.zoom);
+                return { invX: inv, invY: inv, inv: inv };
+            }
+            const invX = INTERNAL_WIDTH / rect.width;
+            const invY = INTERNAL_HEIGHT / rect.height;
+            return { invX, invY, inv: Math.min(invX, invY) };
+        }
+
         function updateZoomTransform() {
             const viewport = document.getElementById('zoom-viewport');
             if (!viewport) return;
@@ -3033,40 +3048,44 @@
             if (zoomSlider) zoomSlider.value = pctNum;
 
             syncHorizontalScrollbar();
+
+            // วาดกรอบเส้นประและจุดจับใหม่ทันทีเมื่อเปลี่ยนระดับการซูม เพื่อให้ขนาดจุดจับพอดีตลอดเวลา
+            if (state.activeShape) {
+                renderActiveShapeOverlay();
+            } else if (state.activeSelection) {
+                renderActiveSelectionOverlay();
+            }
         }
 
-        function setZoomFromSlider(val) {
-            const targetZoom = parseInt(val, 10) / 100;
-            const delta = targetZoom - state.zoom;
-            changeZoom(delta);
-        }
-
-        // ซิงค์ตำแหน่งแถบเลื่อนซ้าย-ขวาด้านล่างให้ตรงกับตำแหน่งกระดานปัจจุบัน
+        // อัปเดตตำแหน่งและสถานะของแถบเลื่อนซ้าย-ขวาด้านล่างให้ตรงกับการซูมและตำแหน่งเลื่อนปัจจุบัน
         function syncHorizontalScrollbar() {
             const board = document.getElementById('board-container');
             const slider = document.getElementById('h-scroll-slider');
-            const btnLeft = document.getElementById('btn-scroll-left');
-            const btnRight = document.getElementById('btn-scroll-right');
-            const statusEl = document.getElementById('h-scroll-status');
+            const leftBtn = document.getElementById('btn-scroll-left');
+            const rightBtn = document.getElementById('btn-scroll-right');
             if (!board || !slider) return;
+
+            const isZoomed = state.zoom > 1.01;
+            slider.disabled = !isZoomed;
+            if (leftBtn) leftBtn.disabled = !isZoomed;
+            if (rightBtn) rightBtn.disabled = !isZoomed;
+
+            if (!isZoomed) {
+                slider.value = 0;
+                return;
+            }
 
             const bw = board.clientWidth;
             const minX = bw - bw * state.zoom;
+            const ratio = minX < 0 ? (state.panX / minX) : 0;
+            slider.value = Math.round(Math.min(1000, Math.max(0, ratio * 1000)));
+        }
 
-            if (state.zoom <= 1.01 || minX >= -1) {
-                slider.disabled = true;
-                slider.value = 0;
-                if (btnLeft) btnLeft.disabled = true;
-                if (btnRight) btnRight.disabled = true;
-                if (statusEl) statusEl.textContent = 'ขยายภาพเพื่อเลื่อน';
-            } else {
-                slider.disabled = false;
-                if (btnLeft) btnLeft.disabled = false;
-                if (btnRight) btnRight.disabled = false;
-                const ratio = Math.min(1, Math.max(0, state.panX / minX));
-                slider.value = Math.round(ratio * 1000);
-                if (statusEl) statusEl.textContent = `เลื่อนแนวนอน ${Math.round(ratio * 100)}%`;
-            }
+        // ปรับระดับการซูมจากแถบสไลเดอร์มุมขวาล่าง
+        function setZoomFromSlider(val) {
+            const targetZoom = parseFloat(val) / 100;
+            if (isNaN(targetZoom)) return;
+            changeZoom(targetZoom - state.zoom);
         }
 
         // เมื่อเด็กลากแถบเลื่อนซ้าย-ขวาด้านล่าง
@@ -3172,14 +3191,18 @@
         }
 
         function updateRefModalTransform() {
-            if (!largeRefCanvas) return;
-            largeRefCanvas.style.transform = `translate(${state.refModalPanX}px, ${state.refModalPanY}px) scale(${state.refModalZoom})`;
+            const canvas = document.getElementById('large-ref-canvas');
             const label = document.getElementById('ref-modal-zoom-label');
-            if (label) label.textContent = `${Math.round(state.refModalZoom * 100)}%`;
+            if (canvas) {
+                canvas.style.transform = `translate(${state.refModalPanX}px, ${state.refModalPanY}px) scale(${state.refModalZoom})`;
+            }
+            if (label) {
+                label.textContent = `${Math.round(state.refModalZoom * 100)}%`;
+            }
         }
 
         function changeRefModalZoom(delta) {
-            state.refModalZoom = Math.min(3.5, Math.max(1.0, +(state.refModalZoom + delta).toFixed(2)));
+            state.refModalZoom = Math.min(4.0, Math.max(1.0, +(state.refModalZoom + delta).toFixed(2)));
             if (state.refModalZoom === 1) {
                 state.refModalPanX = 0;
                 state.refModalPanY = 0;
@@ -3194,13 +3217,13 @@
             updateRefModalTransform();
         }
 
-        /********************************************************************
-         * 5. ระบบวาดภาพ (ดินสอ + รูปทรงเรขาคณิต 23 แบบ ปรับขนาด/เลื่อนได้แบบ MS Paint + ถังเทสี)
-         ********************************************************************/
+        // ฟังก์ชันจัดการเมนูดรอปดาวน์และกรอบเลือกรูปทรงสไตล์ MS Paint
         const SHAPE_TOOLS = [
             'line', 'curve', 'circle', 'rect', 'roundrect', 'polygon', 'triangle',
-            'right_triangle', 'diamond', 'pentagon', 'hexagon', 'arrow_right', 'arrow_left', 'arrow_up',
-            'arrow_down', 'star_4', 'star_5', 'star_6', 'callout_roundrect', 'callout_oval', 'callout_cloud',
+            'right_triangle', 'diamond', 'pentagon', 'hexagon',
+            'arrow_right', 'arrow_left', 'arrow_up', 'arrow_down',
+            'star_4', 'star_5', 'star_6',
+            'callout_roundrect', 'callout_oval', 'callout_cloud',
             'heart', 'lightning'
         ];
 
@@ -3208,83 +3231,200 @@
             return SHAPE_TOOLS.includes(toolName);
         }
 
+        function closePopups() {
+            const brushMenu = document.getElementById('brush-dropdown-menu');
+            const sizeMenu = document.getElementById('size-dropdown-menu');
+            if (brushMenu) brushMenu.classList.add('hidden');
+            if (sizeMenu) sizeMenu.classList.add('hidden');
+        }
+
+        function toggleBrushMenu(e) {
+            if (e) e.stopPropagation();
+            const brushMenu = document.getElementById('brush-dropdown-menu');
+            const sizeMenu = document.getElementById('size-dropdown-menu');
+            const btn = document.getElementById('tool-brush-main');
+            if (sizeMenu) sizeMenu.classList.add('hidden');
+            if (!brushMenu || !btn) return;
+
+            const isHidden = brushMenu.classList.contains('hidden');
+            if (isHidden) {
+                const rect = btn.getBoundingClientRect();
+                brushMenu.style.left = `${Math.max(8, rect.left)}px`;
+                brushMenu.style.top = `${rect.bottom + 4}px`;
+                brushMenu.classList.remove('hidden');
+                if (!['brush', 'marker', 'crayon', 'airbrush'].includes(state.tool)) {
+                    selectTool('brush');
+                }
+            } else {
+                brushMenu.classList.add('hidden');
+            }
+        }
+
+        function toggleSizeMenu(e) {
+            if (e) e.stopPropagation();
+            const sizeMenu = document.getElementById('size-dropdown-menu');
+            const brushMenu = document.getElementById('brush-dropdown-menu');
+            const btn = document.getElementById('btn-size-dropdown');
+            if (brushMenu) brushMenu.classList.add('hidden');
+            if (!sizeMenu || !btn) return;
+
+            const isHidden = sizeMenu.classList.contains('hidden');
+            if (isHidden) {
+                const rect = btn.getBoundingClientRect();
+                sizeMenu.style.left = `${Math.max(8, rect.left)}px`;
+                sizeMenu.style.top = `${rect.bottom + 4}px`;
+                sizeMenu.classList.remove('hidden');
+            } else {
+                sizeMenu.classList.add('hidden');
+            }
+        }
+
         function scrollShapesGallery(dir) {
             const grid = document.getElementById('mspaint-shapes-grid');
             if (!grid) return;
-            grid.scrollBy({ top: dir * 24, behavior: 'smooth' });
+            grid.scrollBy({ top: dir * 20, behavior: 'smooth' });
         }
 
         function toggleShapeFillMode() {
             state.shapeFill = !state.shapeFill;
             const btn = document.getElementById('btn-shape-fill');
             const label = document.getElementById('shape-fill-label');
-            if (label) label.innerHTML = state.shapeFill ? 'Fill <i class="fa-solid fa-caret-down text-[9px] text-slate-400"></i>' : 'No Fill <i class="fa-solid fa-caret-down text-[9px] text-slate-400"></i>';
             if (btn) {
-                btn.classList.toggle('bg-blue-100', state.shapeFill);
-                btn.classList.toggle('border-blue-400', state.shapeFill);
+                if (state.shapeFill) {
+                    btn.classList.add('border-blue-400', 'bg-blue-100');
+                    btn.classList.remove('border-transparent');
+                } else {
+                    btn.classList.remove('border-blue-400', 'bg-blue-100');
+                    btn.classList.add('border-transparent');
+                }
+            }
+            if (label) {
+                label.innerHTML = state.shapeFill
+                    ? 'Fill <i class="fa-solid fa-caret-down text-[9px] text-slate-400"></i>'
+                    : 'No Fill <i class="fa-solid fa-caret-down text-[9px] text-slate-400"></i>';
             }
             if (state.activeShape) {
                 state.activeShape.filled = state.shapeFill;
-                state.activeShape.fillColor = state.color2;
                 renderActiveShapeOverlay();
             }
-            showToast(state.shapeFill ? 'เปิดเติมสีภายในรูปทรงด้วย Color 2' : 'ปิดการเติมสีภายในรูปทรง (วาดเฉพาะเส้นขอบ Color 1)');
+            showToast(state.shapeFill ? 'เปิดการเติมสีภายในรูปทรง (Color 2) แล้ว' : 'ปิดการเติมสีภายในรูปทรง (เฉพาะเส้นขอบ)');
         }
 
-        // เปิด/ปิดเมนูเลือกหัวแปรง (Brushes) และเมนูความหนาเส้น (Size)
-        function closePopups() {
-            const bMenu = document.getElementById('brush-dropdown-menu');
-            const sMenu = document.getElementById('size-dropdown-menu');
-            if (bMenu) bMenu.classList.add('hidden');
-            if (sMenu) sMenu.classList.add('hidden');
+        // ฟังก์ชันของกลุ่ม Clipboard / Image / Text / Eyedropper (Cut / Copy / Paste แบบ MS Paint จริง)
+        function cloneOffscreenCanvas(srcCanvas) {
+            const copy = document.createElement('canvas');
+            copy.width = srcCanvas.width;
+            copy.height = srcCanvas.height;
+            copy.getContext('2d').drawImage(srcCanvas, 0, 0);
+            return copy;
         }
 
-        function toggleBrushMenu(e) {
-            e.stopPropagation();
-            const menu = document.getElementById('brush-dropdown-menu');
-            const sMenu = document.getElementById('size-dropdown-menu');
-            if (sMenu) sMenu.classList.add('hidden');
-            if (!menu) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            menu.style.left = `${rect.left}px`;
-            menu.style.top = `${rect.bottom + 2}px`;
-            menu.classList.toggle('hidden');
-        }
-
-        function toggleSizeMenu(e) {
-            e.stopPropagation();
-            const menu = document.getElementById('size-dropdown-menu');
-            const bMenu = document.getElementById('brush-dropdown-menu');
-            if (bMenu) bMenu.classList.add('hidden');
-            if (!menu) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            menu.style.left = `${Math.max(8, rect.left - 40)}px`;
-            menu.style.top = `${rect.bottom + 2}px`;
-            menu.classList.toggle('hidden');
-        }
-
-        // ฟังก์ชันของกลุ่ม Clipboard / Image / Text / Eyedropper
-        function copyCanvasSelection() {
-            state.copiedCanvasData = {
-                draw: drawCtx.getImageData(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT),
-                color: colorCtx.getImageData(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT)
-            };
-            showToast('คัดลอกภาพบนกระดานไว้ใน Clipboard แล้ว!');
-        }
-
-        function pasteSelectionOrToast() {
-            if (!state.copiedCanvasData) {
-                showToast('กดปุ่ม Copy ก่อนเพื่อคัดลอกภาพมาวางครับ');
+        function copySelection() {
+            if (state.activeSelection) {
+                state.clipboardSelection = {
+                    w: Math.round(state.activeSelection.w),
+                    h: Math.round(state.activeSelection.h),
+                    drawCanvas: cloneOffscreenCanvas(state.activeSelection.drawCanvas),
+                    colorCanvas: cloneOffscreenCanvas(state.activeSelection.colorCanvas)
+                };
+                showToast('คัดลอกส่วนที่เลือกแล้ว! กด Paste (หรือ Ctrl+V) เพื่อวางในจุดที่ต้องการได้');
                 return;
             }
+            showToast('ใช้เครื่องมือ Select ลากคลุมวัตถุที่ต้องการคัดลอกก่อนครับ');
+        }
+
+        function cutSelection() {
+            if (state.activeSelection) {
+                state.clipboardSelection = {
+                    w: Math.round(state.activeSelection.w),
+                    h: Math.round(state.activeSelection.h),
+                    drawCanvas: cloneOffscreenCanvas(state.activeSelection.drawCanvas),
+                    colorCanvas: cloneOffscreenCanvas(state.activeSelection.colorCanvas)
+                };
+                state.activeSelection = null;
+                state.selectionAction = null;
+                fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+                drawCanvas.style.cursor = 'crosshair';
+                updateTraceProgress();
+                showToast('ตัดส่วนที่เลือกเรียบร้อย! กด Paste (หรือ Ctrl+V) เพื่อวางในจุดที่ต้องการได้');
+                return;
+            }
+            showToast('ใช้เครื่องมือ Select ลากคลุมบริเวณที่ต้องการตัดก่อนครับ');
+        }
+
+        function pasteSelection() {
+            if (!state.clipboardSelection) {
+                showToast('ยังไม่มีข้อมูลที่คัดลอกไว้ กด Select คลุมภาพแล้วกด Copy หรือ Cut ก่อนครับ');
+                return;
+            }
+            commitActiveShape();
+            commitActiveSelection();
             saveHistorySnapshot();
-            drawCtx.putImageData(state.copiedCanvasData.draw, 0, 0);
-            colorCtx.putImageData(state.copiedCanvasData.color, 0, 0);
+
+            // คำนวณจุดวางให้อยู่ในมุมมองที่กำลังเปิดดูอยู่ (รองรับทั้งตอนซูมและไม่ซูม)
+            const board = document.getElementById('board-container');
+            let pasteX = 24;
+            let pasteY = 24;
+            if (board && state.zoom > 1) {
+                const scaleX = INTERNAL_WIDTH / board.clientWidth;
+                const scaleY = INTERNAL_HEIGHT / board.clientHeight;
+                pasteX = Math.max(8, Math.round((-state.panX / state.zoom) * scaleX + 20));
+                pasteY = Math.max(8, Math.round((-state.panY / state.zoom) * scaleY + 20));
+            }
+
+            const w = state.clipboardSelection.w;
+            const h = state.clipboardSelection.h;
+            pasteX = Math.min(Math.max(0, INTERNAL_WIDTH - w), pasteX);
+            pasteY = Math.min(Math.max(0, INTERNAL_HEIGHT - h), pasteY);
+
+            state.activeSelection = {
+                x: pasteX,
+                y: pasteY,
+                w: w,
+                h: h,
+                drawCanvas: cloneOffscreenCanvas(state.clipboardSelection.drawCanvas),
+                colorCanvas: cloneOffscreenCanvas(state.clipboardSelection.colorCanvas)
+            };
+            state.selectionAction = null;
+
+            // สลับเป็นเครื่องมือ Select อัตโนมัติเหมือน MS Paint เพื่อให้ลากย้ายจุดวางได้ทันที
+            if (state.tool !== 'select') {
+                state.tool = 'select';
+                document.querySelectorAll('.tool-btn').forEach(btn => btn.classList.remove('active'));
+                const selBtn = document.getElementById('tool-select');
+                if (selBtn) selBtn.classList.add('active');
+            }
+
+            renderActiveSelectionOverlay();
+            showToast('วางภาพแล้ว! ลากย้ายไปวางในจุดที่ต้องการ หรือคลิกพื้นที่ว่างเพื่อประทับภาพ');
+        }
+
+        function deleteActiveSelection() {
+            if (!state.activeSelection) return;
+            state.activeSelection = null;
+            state.selectionAction = null;
+            fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            drawCanvas.style.cursor = 'crosshair';
             updateTraceProgress();
-            showToast('วางภาพจาก Clipboard เรียบร้อยแล้ว!');
+            showToast('ลบส่วนที่เลือกออกแล้ว');
         }
 
         function flipActiveOrCanvasHorizontal() {
+            if (state.activeSelection) {
+                [state.activeSelection.drawCanvas, state.activeSelection.colorCanvas].forEach(c => {
+                    const temp = cloneOffscreenCanvas(c);
+                    const ctx = c.getContext('2d');
+                    ctx.clearRect(0, 0, c.width, c.height);
+                    ctx.save();
+                    ctx.translate(c.width, 0);
+                    ctx.scale(-1, 1);
+                    ctx.drawImage(temp, 0, 0);
+                    ctx.restore();
+                });
+                renderActiveSelectionOverlay();
+                showToast('กลับด้านส่วนที่เลือกซ้าย-ขวาแล้ว!');
+                return;
+            }
             if (state.activeShape) {
                 const tmp = state.activeShape.x1;
                 state.activeShape.x1 = state.activeShape.x2;
@@ -3398,8 +3538,8 @@
 
             const x = Math.min(shape.x1, shape.x2);
             const y = Math.min(shape.y1, shape.y2);
-            const w = Math.max(2, Math.abs(shape.x2 - shape.x1));
-            const h = Math.max(2, Math.abs(shape.y2 - shape.y1));
+            const w = Math.max(1, Math.abs(shape.x2 - shape.x1));
+            const h = Math.max(1, Math.abs(shape.y2 - shape.y1));
             const cx = x + w / 2;
             const cy = y + h / 2;
 
@@ -3541,7 +3681,33 @@
             ctx.restore();
         }
 
-        // คำนวณจุดจับ (Handles) ของรูปทรงที่กำลังเลือกอยู่
+        // คำนวณกรอบด้านนอกของรูปทรงโดยเผื่อระยะออกนอกเส้นขอบเล็กน้อยตามขนาดหน้าจอ เพื่อไม่ให้จุดจับบังรูปทรงขนาดเล็ก
+        function getShapeBoundingBox(shape) {
+            const { invX, invY } = getOverlayScale();
+            const xs = [shape.x1, shape.x2];
+            const ys = [shape.y1, shape.y2];
+            if (shape.type === 'curve' && shape.cx1 !== undefined) {
+                xs.push(shape.cx1, shape.cx2);
+                ys.push(shape.cy1, shape.cy2);
+            }
+            const left = Math.min(...xs);
+            const right = Math.max(...xs);
+            const top = Math.min(...ys);
+            const bottom = Math.max(...ys);
+
+            const padX = (shape.lineWidth * 0.5) + 3 * invX;
+            const padY = (shape.lineWidth * 0.5) + 3 * invY;
+
+            return {
+                left, right, top, bottom,
+                boxLeft: left - padX,
+                boxRight: right + padX,
+                boxTop: top - padY,
+                boxBottom: bottom + padY
+            };
+        }
+
+        // คำนวณจุดจับ (Handles) ของรูปทรงที่กำลังเลือกอยู่ โดยซ่อนจุดกึ่งกลางขอบอัตโนมัติเมื่อรูปทรงเล็กมากเพื่อไม่ให้จุดทับกัน
         function getShapeHandles(shape) {
             if (!shape) return [];
             if (shape.type === 'line') {
@@ -3558,103 +3724,105 @@
                     { id: 'p2', x: shape.x2, y: shape.y2, cursor: 'nwse-resize' }
                 ];
             }
-            const left = Math.min(shape.x1, shape.x2);
-            const right = Math.max(shape.x1, shape.x2);
-            const top = Math.min(shape.y1, shape.y2);
-            const bottom = Math.max(shape.y1, shape.y2);
-            const midX = (left + right) / 2;
-            const midY = (top + bottom) / 2;
+            const { invX, invY } = getOverlayScale();
+            const { boxLeft, boxRight, boxTop, boxBottom } = getShapeBoundingBox(shape);
+            const midX = (boxLeft + boxRight) / 2;
+            const midY = (boxTop + boxBottom) / 2;
+            const boxW_screen = (boxRight - boxLeft) / invX;
+            const boxH_screen = (boxBottom - boxTop) / invY;
 
-            return [
-                { id: 'nw', x: left,  y: top,    cursor: 'nwse-resize' },
-                { id: 'n',  x: midX,  y: top,    cursor: 'ns-resize' },
-                { id: 'ne', x: right, y: top,    cursor: 'nesw-resize' },
-                { id: 'e',  x: right, y: midY,   cursor: 'ew-resize' },
-                { id: 'se', x: right, y: bottom, cursor: 'nwse-resize' },
-                { id: 's',  x: midX,  y: bottom, cursor: 'ns-resize' },
-                { id: 'sw', x: left,  y: bottom, cursor: 'nesw-resize' },
-                { id: 'w',  x: left,  y: midY,   cursor: 'ew-resize' }
+            const handles = [
+                { id: 'nw', x: boxLeft,  y: boxTop,    cursor: 'nwse-resize' },
+                { id: 'ne', x: boxRight, y: boxTop,    cursor: 'nesw-resize' },
+                { id: 'se', x: boxRight, y: boxBottom, cursor: 'nwse-resize' },
+                { id: 'sw', x: boxLeft,  y: boxBottom, cursor: 'nesw-resize' }
             ];
+
+            // แสดงจุดกึ่งกลางด้านบน-ล่าง และซ้าย-ขวา เฉพาะเมื่อด้านนั้นกว้างพอบนหน้าจอ เพื่อไม่ให้จุดเบียดทับกัน
+            if (boxW_screen >= 28) {
+                handles.push(
+                    { id: 'n', x: midX, y: boxTop,    cursor: 'ns-resize' },
+                    { id: 's', x: midX, y: boxBottom, cursor: 'ns-resize' }
+                );
+            }
+            if (boxH_screen >= 28) {
+                handles.push(
+                    { id: 'e', x: boxRight, y: midY, cursor: 'ew-resize' },
+                    { id: 'w', x: boxLeft,  y: midY, cursor: 'ew-resize' }
+                );
+            }
+            return handles;
         }
 
-        // วาดรูปทรงพร้อมกรอบเส้นประและจุดดึงย่อ/ขยาย (Handles) บน fxCanvas เหมือน MS Paint
+        // วาดรูปทรงพร้อมกรอบเส้นประบางและจุดดึงย่อ/ขยายขนาดคงที่บนหน้าจอ (ไม่ขยายใหญ่บังรูปตอนซูม 400%)
         function renderActiveShapeOverlay() {
             fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
             if (!state.activeShape) return;
 
             const s = state.activeShape;
+            const { invX, invY, inv } = getOverlayScale();
+
             // 1. วาดตัวรูปทรงจริง (ขอบใช้ Color 1, สีภายในใช้ Color 2)
             renderShapeObject(fxCtx, s, 'both');
 
-            // 2. วาดกรอบสี่เหลี่ยมเส้นประสีฟ้าล้อมรอบ (Selection Bounding Box)
-            const xs = [s.x1, s.x2];
-            const ys = [s.y1, s.y2];
-            if (s.type === 'curve' && s.cx1 !== undefined) {
-                xs.push(s.cx1, s.cx2);
-                ys.push(s.cy1, s.cy2);
-            }
-            const left = Math.min(...xs);
-            const right = Math.max(...xs);
-            const top = Math.min(...ys);
-            const bottom = Math.max(...ys);
+            // 2. วาดกรอบสี่เหลี่ยมเส้นประบาง 1px บนหน้าจอล้อมรอบด้านนอกรูปทรง
+            const { boxLeft, boxRight, boxTop, boxBottom } = getShapeBoundingBox(s);
 
             fxCtx.save();
-            fxCtx.lineWidth = 1.2;
+            fxCtx.lineWidth = Math.max(0.25, 1 * inv);
             fxCtx.strokeStyle = '#0284c7';
-            fxCtx.setLineDash([4, 4]);
-            fxCtx.strokeRect(left - 4, top - 4, (right - left) + 8, (bottom - top) + 8);
+            fxCtx.setLineDash([4 * inv, 3 * inv]);
+            fxCtx.strokeRect(boxLeft, boxTop, boxRight - boxLeft, boxBottom - boxTop);
 
-            // 3. วาดจุดจับสี่เหลี่ยมสีขาวขอบน้ำเงินสำหรับดึงย่อ/ขยาย (และจุดดัดโค้งสำหรับเส้น Curve)
+            // 3. วาดจุดจับสี่เหลี่ยมขนาด 6x6 พิกเซลหน้าจอเสมอ (เล็ก คมชัด และไม่บังรูปทรงขนาดเล็ก)
             fxCtx.setLineDash([]);
             const handles = getShapeHandles(s);
-            const hSize = 7;
+            const hw = 6 * invX;
+            const hh = 6 * invY;
             handles.forEach(h => {
-                if (h.isCurveCtrl) {
-                    fxCtx.fillStyle = '#ffffff';
-                    fxCtx.strokeStyle = '#0284c7';
-                    fxCtx.lineWidth = 1.5;
-                    fxCtx.beginPath();
-                    fxCtx.rect(h.x - hSize / 2, h.y - hSize / 2, hSize, hSize);
-                    fxCtx.fill();
-                    fxCtx.stroke();
-                } else {
-                    fxCtx.fillStyle = '#ffffff';
-                    fxCtx.strokeStyle = '#1d4ed8';
-                    fxCtx.lineWidth = 1.5;
-                    fxCtx.beginPath();
-                    fxCtx.rect(h.x - hSize / 2, h.y - hSize / 2, hSize, hSize);
-                    fxCtx.fill();
-                    fxCtx.stroke();
-                }
+                fxCtx.fillStyle = '#ffffff';
+                fxCtx.strokeStyle = h.isCurveCtrl ? '#0284c7' : '#1d4ed8';
+                fxCtx.lineWidth = Math.max(0.25, 1.2 * inv);
+                fxCtx.beginPath();
+                fxCtx.rect(h.x - hw / 2, h.y - hh / 2, hw, hh);
+                fxCtx.fill();
+                fxCtx.stroke();
             });
             fxCtx.restore();
         }
 
-        // ตรวจสอบว่าเมาส์ชี้โดนจุดย่อ/ขยาย (Handle) หรือภายในกรอบรูปทรงเพื่อลากย้าย
+        // ตรวจสอบการชี้เมาส์ด้วยพิกัดพิกเซลหน้าจอจริง ทำให้ทั้งกดจุดจับและกดลากย้ายรูปทรงเล็กๆ ทำได้แม่นยำ
         function hitTestActiveShape(pt) {
             if (!state.activeShape) return null;
             const s = state.activeShape;
-            const hitRadius = 13;
+            const { invX, invY } = getOverlayScale();
+            const { boxLeft, boxRight, boxTop, boxBottom } = getShapeBoundingBox(s);
+
+            const boxW_screen = (boxRight - boxLeft) / invX;
+            const boxH_screen = (boxBottom - boxTop) / invY;
+            // รัศมีการจับจุดย่อขยายคิดเป็นพิกเซลหน้าจอจริง (ไม่เกิน 6px และหดลงเมื่อกรอบเล็กมากเพื่อเหลือพื้นที่ตรงกลางไว้ลากย้าย)
+            const handleHitScreenR = (s.type === 'line' || s.type === 'curve')
+                ? 7
+                : Math.min(6, Math.max(3.5, Math.min(boxW_screen, boxH_screen) * 0.28));
 
             const handles = getShapeHandles(s);
             for (const h of handles) {
-                if (Math.hypot(pt.x - h.x, pt.y - h.y) <= hitRadius) {
+                const dxScreen = (pt.x - h.x) / invX;
+                const dyScreen = (pt.y - h.y) / invY;
+                if (Math.hypot(dxScreen, dyScreen) <= handleHitScreenR) {
                     return h;
                 }
             }
 
-            const xs = [s.x1, s.x2];
-            const ys = [s.y1, s.y2];
-            if (s.type === 'curve' && s.cx1 !== undefined) {
-                xs.push(s.cx1, s.cx2);
-                ys.push(s.cy1, s.cy2);
-            }
-            const left = Math.min(...xs) - 8;
-            const right = Math.max(...xs) + 8;
-            const top = Math.min(...ys) - 8;
-            const bottom = Math.max(...ys) + 8;
-
-            if (pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom) {
+            // คลิกพื้นที่ด้านในหรือชิดกรอบเส้นประเพื่อลากย้ายตำแหน่งได้สะดวกแม้รูปทรงจะเล็กมาก
+            const moveMarginX = 3 * invX;
+            const moveMarginY = 3 * invY;
+            if (
+                pt.x >= boxLeft - moveMarginX &&
+                pt.x <= boxRight + moveMarginX &&
+                pt.y >= boxTop - moveMarginY &&
+                pt.y <= boxBottom + moveMarginY
+            ) {
                 return { id: 'move', cursor: 'move' };
             }
             return null;
@@ -3685,6 +3853,180 @@
             state.shapeAction = null;
             fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
             drawCanvas.style.cursor = 'crosshair';
+        }
+
+        /********************************************************************
+         * 5.5 ระบบ SELECT แบบ MS PAINT (เส้นประบาง 1px + ยกพื้นผิวทั้งก้อน + ย้าย/ย่อขยาย)
+         ********************************************************************/
+        // ยกพื้นผิวทั้งหมด (สี + พื้นหลังขาวทึบ + เส้นวาด) ออกจากบริเวณที่ลากคลุม
+        function liftSelectionFromCanvas(rx, ry, rw, rh) {
+            const x = Math.max(0, Math.min(INTERNAL_WIDTH - 2, Math.round(rx)));
+            const y = Math.max(0, Math.min(INTERNAL_HEIGHT - 2, Math.round(ry)));
+            const w = Math.max(2, Math.min(INTERNAL_WIDTH - x, Math.round(rw)));
+            const h = Math.max(2, Math.min(INTERNAL_HEIGHT - y, Math.round(rh)));
+
+            saveHistorySnapshot();
+
+            // 1. สร้างแผ่นเลเยอร์เส้นวาด (drawCanvas) ของส่วนที่เลือก
+            const selDraw = document.createElement('canvas');
+            selDraw.width = w;
+            selDraw.height = h;
+            const sDrawCtx = selDraw.getContext('2d');
+            sDrawCtx.drawImage(drawCanvas, x, y, w, h, 0, 0, w, h);
+
+            // 2. สร้างแผ่นพื้นผิวทึบ (พื้นขาว + สีที่ระบายจาก colorCanvas) เพื่อให้ขยับมาทั้งก้อนเหมือน Paint จริง
+            const selColor = document.createElement('canvas');
+            selColor.width = w;
+            selColor.height = h;
+            const sColorCtx = selColor.getContext('2d');
+            sColorCtx.fillStyle = '#ffffff';
+            sColorCtx.fillRect(0, 0, w, h);
+            sColorCtx.drawImage(colorCanvas, x, y, w, h, 0, 0, w, h);
+
+            // 3. ลบพื้นที่เดิมบนกระดานหลักออก (เสมือนตัดยกชิ้นส่วนขึ้นมาลอยอยู่)
+            drawCtx.clearRect(x, y, w, h);
+            colorCtx.clearRect(x, y, w, h);
+
+            state.activeSelection = {
+                x,
+                y,
+                w,
+                h,
+                drawCanvas: selDraw,
+                colorCanvas: selColor
+            };
+            state.selectionAction = null;
+            renderActiveSelectionOverlay();
+        }
+
+        function getSelectionHandles(sel) {
+            if (!sel) return [];
+            const { invX, invY } = getOverlayScale();
+            const left = sel.x;
+            const right = sel.x + sel.w;
+            const top = sel.y;
+            const bottom = sel.y + sel.h;
+            const midX = (left + right) / 2;
+            const midY = (top + bottom) / 2;
+            const wScreen = sel.w / invX;
+            const hScreen = sel.h / invY;
+
+            const handles = [
+                { id: 'nw', x: left,  y: top,    cursor: 'nwse-resize' },
+                { id: 'ne', x: right, y: top,    cursor: 'nesw-resize' },
+                { id: 'se', x: right, y: bottom, cursor: 'nwse-resize' },
+                { id: 'sw', x: left,  y: bottom, cursor: 'nesw-resize' }
+            ];
+
+            if (wScreen >= 28) {
+                handles.push(
+                    { id: 'n', x: midX, y: top,    cursor: 'ns-resize' },
+                    { id: 's', x: midX, y: bottom, cursor: 'ns-resize' }
+                );
+            }
+            if (hScreen >= 28) {
+                handles.push(
+                    { id: 'e', x: right, y: midY, cursor: 'ew-resize' },
+                    { id: 'w', x: left,  y: midY, cursor: 'ew-resize' }
+                );
+            }
+            return handles;
+        }
+
+        function hitTestActiveSelection(pt) {
+            if (!state.activeSelection) return null;
+            const sel = state.activeSelection;
+            const { invX, invY } = getOverlayScale();
+            const wScreen = sel.w / invX;
+            const hScreen = sel.h / invY;
+            const handleHitScreenR = Math.min(6, Math.max(3.5, Math.min(wScreen, hScreen) * 0.28));
+
+            const handles = getSelectionHandles(sel);
+            for (const h of handles) {
+                const dxScreen = (pt.x - h.x) / invX;
+                const dyScreen = (pt.y - h.y) / invY;
+                if (Math.hypot(dxScreen, dyScreen) <= handleHitScreenR) {
+                    return h;
+                }
+            }
+
+            if (pt.x >= sel.x && pt.x <= sel.x + sel.w && pt.y >= sel.y && pt.y <= sel.y + sel.h) {
+                return { id: 'move', cursor: 'move' };
+            }
+            return null;
+        }
+
+        // วาดกรอบ Select เส้นประบาง 1px บนหน้าจอ พร้อมพื้นผิวทั้งก้อนและจุดปรับขนาดคงที่ทุกการซูม
+        function renderActiveSelectionOverlay() {
+            fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            if (!state.activeSelection) return;
+
+            const sel = state.activeSelection;
+            const { invX, invY, inv } = getOverlayScale();
+
+            // กรณีกำลังลากเมาส์คลุมพื้นที่ครั้งแรก (แสดงเฉพาะเส้นประบาง 1px บนหน้าจอ)
+            if (state.selectionAction === 'creating') {
+                const x = Math.min(sel.x1, sel.x2);
+                const y = Math.min(sel.y1, sel.y2);
+                const w = Math.abs(sel.x2 - sel.x1);
+                const h = Math.abs(sel.y2 - sel.y1);
+
+                fxCtx.save();
+                fxCtx.lineWidth = Math.max(0.25, 1 * inv);
+                fxCtx.strokeStyle = '#0284c7';
+                fxCtx.setLineDash([4 * inv, 3 * inv]);
+                fxCtx.strokeRect(x, y, w, h);
+                fxCtx.restore();
+                return;
+            }
+
+            // กรณียกพื้นผิวขึ้นมาแล้ว: วาดพื้นผิวทั้งก้อน + กรอบเส้นประบาง 1px + จุดย่อขยายขนาดคงที่
+            fxCtx.save();
+            fxCtx.drawImage(sel.colorCanvas, sel.x, sel.y, sel.w, sel.h);
+            fxCtx.drawImage(sel.drawCanvas, sel.x, sel.y, sel.w, sel.h);
+
+            fxCtx.lineWidth = Math.max(0.25, 1 * inv);
+            fxCtx.strokeStyle = '#0284c7';
+            fxCtx.setLineDash([4 * inv, 3 * inv]);
+            fxCtx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+
+            fxCtx.setLineDash([]);
+            const handles = getSelectionHandles(sel);
+            const hw = 6 * invX;
+            const hh = 6 * invY;
+            handles.forEach(h => {
+                fxCtx.fillStyle = '#ffffff';
+                fxCtx.strokeStyle = '#0284c7';
+                fxCtx.lineWidth = Math.max(0.25, 1.2 * inv);
+                fxCtx.beginPath();
+                fxCtx.rect(h.x - hw / 2, h.y - hh / 2, hw, hh);
+                fxCtx.fill();
+                fxCtx.stroke();
+            });
+            fxCtx.restore();
+        }
+
+        // วางพื้นผิวที่เลือกกลับลงบนกระดานหลักเมื่อคลิกพื้นที่ว่างด้านนอกหรือเปลี่ยนเครื่องมือ
+        function commitActiveSelection() {
+            if (!state.activeSelection) return;
+            if (state.selectionAction === 'creating') {
+                state.activeSelection = null;
+                state.selectionAction = null;
+                fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+                return;
+            }
+
+            const sel = state.activeSelection;
+            // ล้างเส้นเดิมบน drawCanvas ในตำแหน่งปลายทางก่อน เพื่อให้พื้นผิวสีขาวทึบที่ย้ายมาทับเส้นเก่าได้สนิทเหมือน Paint จริง
+            drawCtx.clearRect(sel.x, sel.y, sel.w, sel.h);
+            colorCtx.drawImage(sel.colorCanvas, sel.x, sel.y, sel.w, sel.h);
+            drawCtx.drawImage(sel.drawCanvas, sel.x, sel.y, sel.w, sel.h);
+
+            state.activeSelection = null;
+            state.selectionAction = null;
+            fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+            drawCanvas.style.cursor = 'crosshair';
+            updateTraceProgress();
         }
 
         function startDrawing(e) {
@@ -3735,6 +4077,40 @@
                 return;
             }
 
+            // กรณีที่มีกรอบ Select ลอยอยู่บนกระดาน (ย้าย / ย่อขยาย / คลิกด้านนอกเพื่อวางลงกระดาน)
+            if (state.activeSelection && state.selectionAction !== 'creating') {
+                const hit = hitTestActiveSelection(pt);
+                if (hit) {
+                    state.isDrawing = true;
+                    state.selectionAction = hit.id;
+                    state.selectionDragStart = pt;
+                    state.selectionInitialSnapshot = {
+                        x: state.activeSelection.x,
+                        y: state.activeSelection.y,
+                        w: state.activeSelection.w,
+                        h: state.activeSelection.h
+                    };
+                    return;
+                } else {
+                    // คลิกนอกกรอบ Select = วางพื้นผิวที่เลือกไว้ลงกระดานทันที แล้วเริ่มลากคลุมใหม่
+                    commitActiveSelection();
+                }
+            }
+
+            // กรณีที่ใช้เครื่องมือ Select ลากคลุมพื้นที่ใหม่
+            if (state.tool === 'select') {
+                state.isDrawing = true;
+                state.selectionAction = 'creating';
+                state.activeSelection = {
+                    x1: pt.x,
+                    y1: pt.y,
+                    x2: pt.x,
+                    y2: pt.y
+                };
+                renderActiveSelectionOverlay();
+                return;
+            }
+
             // กรณีที่มีรูปทรงค้างอยู่ในกรอบปรับขนาด (MS Paint Transform Mode)
             if (state.activeShape) {
                 const hit = hitTestActiveShape(pt);
@@ -3750,13 +4126,12 @@
                 }
             }
 
-            // ถ้าเป็นโหมดสร้างรูปทรงเรขาคณิตใหม่ หรือเครื่องมือ Select
-            if (isShapeTool(state.tool) || state.tool === 'select') {
+            // ถ้าเป็นโหมดสร้างรูปทรงเรขาคณิตใหม่
+            if (isShapeTool(state.tool)) {
                 state.isDrawing = true;
                 state.shapeAction = 'creating';
-                const shapeType = state.tool === 'select' ? 'rect' : state.tool;
                 state.activeShape = {
-                    type: shapeType,
+                    type: state.tool,
                     x1: pt.x,
                     y1: pt.y,
                     x2: pt.x,
@@ -3768,7 +4143,7 @@
                     color: state.color,          // Color 1 เป็นสีเส้นขอบรูปทรงเสมอ
                     fillColor: state.color2,     // Color 2 เป็นสีพื้นภายในรูปทรงเสมอ
                     lineWidth: state.brushSize,
-                    filled: state.tool === 'select' ? false : state.shapeFill
+                    filled: state.shapeFill
                 };
                 renderActiveShapeOverlay();
                 return;
@@ -3806,17 +4181,56 @@
                 return;
             }
 
-            // เปลี่ยนรูปเมาส์เมื่อชี้ที่จุดย่อ/ขยายหรือภายในกรอบรูปทรง (แม้ไม่ได้กดเมาส์ค้าง)
-            if (!state.isDrawing && state.activeShape && !e.touches) {
-                const hoverPt = getCanvasPoint(e);
-                const hit = hitTestActiveShape(hoverPt);
-                drawCanvas.style.cursor = hit ? hit.cursor : 'crosshair';
-                return;
+            // เปลี่ยนรูปเมาส์เมื่อชี้ที่กรอบ Select หรือกรอบรูปทรง
+            if (!state.isDrawing && !e.touches) {
+                if (state.activeSelection && state.selectionAction !== 'creating') {
+                    const hoverPt = getCanvasPoint(e);
+                    const hit = hitTestActiveSelection(hoverPt);
+                    drawCanvas.style.cursor = hit ? hit.cursor : 'crosshair';
+                    return;
+                }
+                if (state.activeShape) {
+                    const hoverPt = getCanvasPoint(e);
+                    const hit = hitTestActiveShape(hoverPt);
+                    drawCanvas.style.cursor = hit ? hit.cursor : 'crosshair';
+                    return;
+                }
             }
 
             if (!state.isDrawing) return;
             e.preventDefault();
             const pt = getCanvasPoint(e);
+
+            // กรณีที่กำลังสร้าง ลากย้าย หรือดึงย่อ/ขยายกรอบ Select
+            if (state.activeSelection && state.selectionAction) {
+                const sel = state.activeSelection;
+                if (state.selectionAction === 'creating') {
+                    sel.x2 = pt.x;
+                    sel.y2 = pt.y;
+                } else if (state.selectionAction === 'move') {
+                    const dx = pt.x - state.selectionDragStart.x;
+                    const dy = pt.y - state.selectionDragStart.y;
+                    sel.x = state.selectionInitialSnapshot.x + dx;
+                    sel.y = state.selectionInitialSnapshot.y + dy;
+                } else {
+                    const init = state.selectionInitialSnapshot;
+                    let left = init.x;
+                    let right = init.x + init.w;
+                    let top = init.y;
+                    let bottom = init.y + init.h;
+                    if (state.selectionAction.includes('w')) left = Math.min(right - 2, pt.x);
+                    if (state.selectionAction.includes('e')) right = Math.max(left + 2, pt.x);
+                    if (state.selectionAction.includes('n')) top = Math.min(bottom - 2, pt.y);
+                    if (state.selectionAction.includes('s')) bottom = Math.max(top + 2, pt.y);
+
+                    sel.x = left;
+                    sel.y = top;
+                    sel.w = right - left;
+                    sel.h = bottom - top;
+                }
+                renderActiveSelectionOverlay();
+                return;
+            }
 
             // กรณีที่กำลังสร้าง ลากย้าย หรือดึงย่อ/ขยายรูปทรงเรขาคณิต
             if (state.activeShape && state.shapeAction) {
@@ -3849,23 +4263,25 @@
                         s.cy2 = init.cy2 + dy;
                     }
                 } else if (state.shapeAction === 'p1') {
-                    s.x1 = pt.x;
-                    s.y1 = pt.y;
+                    s.x1 = init.x1 + (pt.x - state.shapeDragStart.x);
+                    s.y1 = init.y1 + (pt.y - state.shapeDragStart.y);
                 } else if (state.shapeAction === 'p2') {
-                    s.x2 = pt.x;
-                    s.y2 = pt.y;
+                    s.x2 = init.x2 + (pt.x - state.shapeDragStart.x);
+                    s.y2 = init.y2 + (pt.y - state.shapeDragStart.y);
                 } else if (state.shapeAction === 'c1') {
-                    s.cx1 = pt.x;
-                    s.cy1 = pt.y;
+                    s.cx1 = init.cx1 + (pt.x - state.shapeDragStart.x);
+                    s.cy1 = init.cy1 + (pt.y - state.shapeDragStart.y);
                 } else if (state.shapeAction === 'c2') {
-                    s.cx2 = pt.x;
-                    s.cy2 = pt.y;
+                    s.cx2 = init.cx2 + (pt.x - state.shapeDragStart.x);
+                    s.cy2 = init.cy2 + (pt.y - state.shapeDragStart.y);
                 } else {
-                    // ดึงจุดจับทั้ง 8 ทิศทาง (nw, n, ne, e, se, s, sw, w)
-                    if (state.shapeAction.includes('w')) s.x1 = pt.x;
-                    if (state.shapeAction.includes('e')) s.x2 = pt.x;
-                    if (state.shapeAction.includes('n')) s.y1 = pt.y;
-                    if (state.shapeAction.includes('s')) s.y2 = pt.y;
+                    // ดึงจุดจับทั้ง 8 ทิศทางโดยคำนวณจากระยะเลื่อนเมาส์ เพื่อไม่ให้ขอบรูปกระโดดขณะปรับขนาดเล็กๆ
+                    const dx = pt.x - state.shapeDragStart.x;
+                    const dy = pt.y - state.shapeDragStart.y;
+                    if (state.shapeAction.includes('w')) s.x1 = init.x1 + dx;
+                    if (state.shapeAction.includes('e')) s.x2 = init.x2 + dx;
+                    if (state.shapeAction.includes('n')) s.y1 = init.y1 + dy;
+                    if (state.shapeAction.includes('s')) s.y2 = init.y2 + dy;
                 }
 
                 renderActiveShapeOverlay();
@@ -3884,11 +4300,40 @@
             }
             if (!state.isDrawing) return;
 
+            // จบการลากคลุมหรือย้าย/ย่อขยาย Select
+            if (state.activeSelection && state.selectionAction) {
+                if (state.selectionAction === 'creating') {
+                    const sel = state.activeSelection;
+                    const { invX, invY } = getOverlayScale();
+                    const minX = Math.min(sel.x1, sel.x2);
+                    const minY = Math.min(sel.y1, sel.y2);
+                    const w = Math.abs(sel.x2 - sel.x1);
+                    const h = Math.abs(sel.y2 - sel.y1);
+                    const wScreen = w / invX;
+                    const hScreen = h / invY;
+
+                    if (wScreen < 4 || hScreen < 4) {
+                        // คลิกเฉยๆ โดยไม่ได้ลากคลุมพื้นที่
+                        state.activeSelection = null;
+                        state.selectionAction = null;
+                        fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+                    } else {
+                        liftSelectionFromCanvas(minX, minY, w, h);
+                    }
+                } else {
+                    state.selectionAction = null;
+                    renderActiveSelectionOverlay();
+                }
+                state.isDrawing = false;
+                return;
+            }
+
             if (state.activeShape && state.shapeAction) {
                 const s = state.activeShape;
-                const dist = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
-                if (state.shapeAction === 'creating' && dist < 5) {
-                    // ถ้าคลิกเฉยๆ โดยไม่ได้ลาก ให้ยกเลิกกรอบเล็กจิ๋ว
+                const { invX, invY } = getOverlayScale();
+                const screenDist = Math.hypot((s.x2 - s.x1) / invX, (s.y2 - s.y1) / invY);
+                if (state.shapeAction === 'creating' && screenDist < 4) {
+                    // ถ้าคลิกเฉยๆ โดยไม่ได้ลาก ให้ยกเลิก (รองรับการวาดดวงตา/แก้ม/จมูกขนาดเล็กตอนซูม 400% ได้โดยไม่ถูกยกเลิก)
                     cancelActiveShape();
                 } else {
                     // จัดระเบียบพิกัดซ้าย-ขวา/บน-ล่าง ของรูปทรง 2 มิติให้พร้อมดึงจุดย่อ/ขยายทั้ง 8 ทิศ
@@ -4097,6 +4542,7 @@
          ********************************************************************/
         function switchGameMode(mode) {
             commitActiveShape();
+            commitActiveSelection();
             state.gameMode = mode;
             const singleBtn = document.getElementById('mode-single-btn');
             const compBtn = document.getElementById('mode-comp-btn');
@@ -4230,6 +4676,7 @@
         // ระบบกรรมการตรวจให้คะแนน 100 คะแนนเต็ม ตามเกณฑ์การแข่งขันศิลปหัตถกรรมนักเรียน
         function evaluateCompetitionScore() {
             commitActiveShape();
+            commitActiveSelection();
             const tracePct = updateTraceProgress();
             const colorPixels = colorCtx.getImageData(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT).data;
             const drawPixels = drawCtx.getImageData(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT).data;
@@ -4300,6 +4747,7 @@
 
         function selectCharacter(charKey) {
             commitActiveShape();
+            commitActiveSelection();
             state.currentCharacter = charKey;
             document.querySelectorAll('.char-card').forEach(btn => btn.classList.remove('active'));
             const btn = document.getElementById(`char-${charKey}`);
@@ -4312,6 +4760,7 @@
 
         function selectPose(poseKey) {
             commitActiveShape();
+            commitActiveSelection();
             state.currentPose = poseKey;
             state.currentStep = 'all';
 
@@ -4342,6 +4791,9 @@
         function selectTool(toolName) {
             if (state.activeShape && state.tool !== toolName) {
                 commitActiveShape();
+            }
+            if (state.activeSelection && state.tool !== toolName) {
+                commitActiveSelection();
             }
             if (state.textPosition && toolName !== 'text') {
                 commitTextTool();
@@ -4469,6 +4921,19 @@
                 cancelActiveShape();
                 return;
             }
+            if (state.activeSelection) {
+                state.activeSelection = null;
+                state.selectionAction = null;
+                fxCtx.clearRect(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT);
+                if (state.history.length > 0) {
+                    const prev = state.history.pop();
+                    drawCtx.putImageData(prev.draw, 0, 0);
+                    colorCtx.putImageData(prev.color, 0, 0);
+                }
+                updateUndoRedoButtons();
+                updateTraceProgress();
+                return;
+            }
             if (state.history.length === 0) return;
             state.redoStack.push({
                 draw: drawCtx.getImageData(0, 0, INTERNAL_WIDTH, INTERNAL_HEIGHT),
@@ -4503,6 +4968,7 @@
 
         function openClearModal() {
             commitActiveShape();
+            commitActiveSelection();
             openModal(
                 'ล้างกระดานเริ่มวาดใหม่?',
                 'ต้องการลบเส้นและสีที่วาดไว้ทั้งหมด เพื่อเริ่มฝึกวาดใหม่ใช่ไหมครับ? (เส้นประต้นแบบยังคงอยู่)',
@@ -4526,6 +4992,7 @@
 
         function downloadArtwork() {
             commitActiveShape();
+            commitActiveSelection();
             const exportCanvas = document.createElement('canvas');
             exportCanvas.width = INTERNAL_WIDTH;
             exportCanvas.height = INTERNAL_HEIGHT;
@@ -4713,12 +5180,51 @@
             }
 
             window.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter' && state.activeShape) {
+                const isInputFocused = (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA'));
+                if (isInputFocused) return;
+
+                if (e.key === 'Enter' && (state.activeShape || state.activeSelection)) {
                     e.preventDefault();
                     commitActiveShape();
-                } else if (e.key === 'Escape' && state.activeShape) {
+                    commitActiveSelection();
+                } else if (e.key === 'Escape' && (state.activeShape || state.activeSelection)) {
                     e.preventDefault();
                     cancelActiveShape();
+                    if (state.activeSelection) {
+                        undoStroke();
+                    }
+                } else if ((e.key === 'Delete' || e.key === 'Backspace') && state.activeSelection) {
+                    e.preventDefault();
+                    deleteActiveSelection();
+                } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) && (state.activeShape || state.activeSelection)) {
+                    // กดปุ่มลูกศรบนคีย์บอร์ดเพื่อขยับรูปทรงหรือ Select ทีละนิดให้ตรงจุดเล็กๆ ได้เหมือน MS Paint
+                    e.preventDefault();
+                    const step = e.shiftKey ? 5 : (state.zoom >= 2 ? 0.5 : 1);
+                    const dx = e.key === 'ArrowLeft' ? -step : (e.key === 'ArrowRight' ? step : 0);
+                    const dy = e.key === 'ArrowUp' ? -step : (e.key === 'ArrowDown' ? step : 0);
+                    if (state.activeShape) {
+                        const s = state.activeShape;
+                        s.x1 += dx; s.x2 += dx;
+                        s.y1 += dy; s.y2 += dy;
+                        if (s.type === 'curve') {
+                            s.cx1 += dx; s.cx2 += dx;
+                            s.cy1 += dy; s.cy2 += dy;
+                        }
+                        renderActiveShapeOverlay();
+                    } else if (state.activeSelection && state.selectionAction !== 'creating') {
+                        state.activeSelection.x += dx;
+                        state.activeSelection.y += dy;
+                        renderActiveSelectionOverlay();
+                    }
+                } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+                    e.preventDefault();
+                    copySelection();
+                } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+                    e.preventDefault();
+                    cutSelection();
+                } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                    e.preventDefault();
+                    pasteSelection();
                 } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
                     e.preventDefault();
                     if (e.shiftKey) redoStroke();
